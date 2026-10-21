@@ -330,12 +330,22 @@
       <label style="display:block;font-size:12.5px;font-weight:700;color:var(--blueprint-700);margin-bottom:5px;">① 匯出範圍（業主）</label>
       <select id="exportOwnerScope"></select>
     </div>
-    <label style="display:block;font-size:12.5px;font-weight:700;color:var(--blueprint-700);margin-bottom:6px;">② 選擇排序方式（點下去就會匯出）</label>
+    <div style="margin-bottom:14px;">
+      <label style="display:block;font-size:12.5px;font-weight:700;color:var(--blueprint-700);margin-bottom:5px;">② 月份（依施工日期）</label>
+      <select id="exportMonth"></select>
+    </div>
+    <div style="margin-bottom:14px;">
+      <label style="display:block;font-size:12.5px;font-weight:700;color:var(--blueprint-700);margin-bottom:5px;">③ 請款狀態</label>
+      <select id="exportPaid">
+        <option value="all">全部（請款單只帶入未請款）</option>
+        <option value="unpaid">只匯出：未請款</option>
+        <option value="paid">只匯出：已請款</option>
+      </select>
+    </div>
+    <label style="display:block;font-size:12.5px;font-weight:700;color:var(--blueprint-700);margin-bottom:6px;">④ 選擇排序方式（點下去就會匯出）</label>
     <div style="display:flex;flex-direction:column;gap:8px;">
       <button class="btn-ghost" style="width:100%;justify-content:flex-start;" onclick="runExport('date_asc')">📅 施工日期：舊 → 新</button>
       <button class="btn-ghost" style="width:100%;justify-content:flex-start;" onclick="runExport('date_desc')">📅 施工日期：新 → 舊</button>
-      <button class="btn-ghost" style="width:100%;justify-content:flex-start;" onclick="runExport('status')">🚧 案場狀態：已完工優先</button>
-      <button class="btn-ghost" style="width:100%;justify-content:flex-start;" onclick="runExport('paid')">💰 請款狀態：已請款優先</button>
     </div>
     <button class="btn-ghost" style="width:100%;margin-top:12px;" onclick="closeExportSortModal()">取消</button>
   </div>
@@ -1470,7 +1480,10 @@ function renderTotals(){
   const count = entries.length;
   const doneCount = entries.filter(e=>e.status==='已完工').length;
   const paidCount = entries.filter(e=>e.paid).length;
-  const unpaidSum = entries.reduce((s,e)=> e.paid ? s : s+(parseFloat(e.taxed)||parseFloat(e.untaxed)||0), 0);
+  const amt = e => (parseFloat(e.taxed)||parseFloat(e.untaxed)||0);
+  const inStatus = e => filterStatus==='all' || e.status===filterStatus;
+  const paidSum = entries.reduce((s,e)=> (e.paid && inStatus(e)) ? s+amt(e) : s, 0);
+  const unpaidSum = entries.reduce((s,e)=> (!e.paid && inStatus(e)) ? s+amt(e) : s, 0);
   const isAllActive = filterStatus==='all' && filterPaid==='all';
   document.getElementById('totalsBar').innerHTML = `
     <div class="stat clickable ${isAllActive?'stat-active':''}" onclick="resetFilters()"><div class="num mono">${count}</div><div class="lbl">總筆數</div></div>
@@ -1478,7 +1491,9 @@ function renderTotals(){
     <div class="stat status-red clickable ${filterStatus==='施工中'?'stat-active':''}" onclick="setFilterStatus('施工中')"><div class="num mono">${count-doneCount}</div><div class="lbl">施工中</div></div>
     <div class="stat status-green clickable ${filterPaid==='paid'?'stat-active':''}" onclick="setFilterPaidToggle('paid')"><div class="num mono">${paidCount}</div><div class="lbl">已請款</div></div>
     <div class="stat status-red clickable ${filterPaid==='unpaid'?'stat-active':''}" onclick="setFilterPaidToggle('unpaid')"><div class="num mono">${count-paidCount}</div><div class="lbl">未請款</div></div>
-    <div class="stat clickable ${filterPaid==='unpaid'?'stat-active':''}" onclick="setFilterPaidToggle('unpaid')"><div class="num mono">${isUnlocked ? '$'+fmtMoney(unpaidSum) : '🔒'}</div><div class="lbl">待收金額</div></div>
+    ${filterPaid==='paid'
+      ? `<div class="stat status-green stat-active"><div class="num mono">${isUnlocked ? '$'+fmtMoney(paidSum) : '🔒'}</div><div class="lbl">已請款金額</div></div>`
+      : `<div class="stat clickable ${filterPaid==='unpaid'?'stat-active':''}" onclick="setFilterPaidToggle('unpaid')"><div class="num mono">${isUnlocked ? '$'+fmtMoney(unpaidSum) : '🔒'}</div><div class="lbl">待收金額</div></div>`}
   `;
 }
 
@@ -1600,17 +1615,229 @@ function openExportSortModal(){
     // if the list is currently filtered to one owner, preselect that owner
     if(filterOwner !== 'all') sel.value = 'owner:' + filterOwner;
   }
+  const ms = document.getElementById('exportMonth');
+  if(ms){
+    const months = [...new Set(entries.map(e=>(e.date||'').slice(0,7)).filter(Boolean))].sort().reverse();
+    ms.innerHTML = `<option value="all">全部月份</option>` + months.map(m=>`<option value="${m}">${m.slice(0,4)}年${parseInt(m.slice(5,7),10)}月</option>`).join('');
+  }
+  const ps = document.getElementById('exportPaid'); if(ps) ps.value = 'all';
   document.getElementById('exportSortModal').classList.add('show');
 }
 function closeExportSortModal(){ document.getElementById('exportSortModal').classList.remove('show'); }
 async function runExport(mode){
   const sel = document.getElementById('exportOwnerScope');
   const scope = sel ? sel.value : 'all';
+  const month = (document.getElementById('exportMonth')||{}).value || 'all';
+  const paid = (document.getElementById('exportPaid')||{}).value || 'all';
   closeExportSortModal();
-  await exportExcel(mode, scope);
+  await exportExcel(mode, scope, {month, paid});
 }
 
-async function exportExcel(sortMode, ownerScope){
+/* ---------- Sheet 3: 請款單（可直接列印給業主） ---------- */
+function billSheetName(wb, base){
+  let name = base.replace(/[\\\/\?\*\[\]:]/g,'_').slice(0,31) || '請款單';
+  let n = name, i = 2;
+  while(wb.getWorksheet(n)){ const suf = '_'+(i++); n = name.slice(0,31-suf.length)+suf; }
+  return n;
+}
+function buildBillSheet(wb, sheetName, ownerName, list, month){
+  const ws = wb.addWorksheet(billSheetName(wb, sheetName), {views:[{showGridLines:false}]});
+  const F = (size, bold)=>({ name:'標楷體', size:size, bold: bold!==false });
+  const GREEN = { type:'pattern', pattern:'solid', fgColor:{argb:'FFCCFFCC'} };
+  const YELLOW = { type:'pattern', pattern:'solid', fgColor:{argb:'FFFFFF99'} };
+  const MONEY = '"$"#,##0;-"$"#,##0;"-"';
+  const MONEY_BLANK = '"$"#,##0;-"$"#,##0;';
+  const T = {style:'thin'}, M = {style:'medium'};
+  [3,6,16,44,16,13,16,13,18].forEach((w,i)=>{ ws.getColumn(i+1).width = w; });   // A..I
+
+  const cellAt = (r,c)=>ws.getCell(r,c);
+  const put = (r,c,v,font,align,extra)=>{
+    const cell = cellAt(r,c);
+    cell.value = v;
+    cell.font = font;
+    cell.alignment = Object.assign({vertical:'middle', horizontal:'left'}, align||{});
+    if(extra){ if(extra.fill) cell.fill = extra.fill; if(extra.numFmt) cell.numFmt = extra.numFmt; }
+    return cell;
+  };
+  const mergeRow = (r,c1,c2)=>{ if(c2>c1) ws.mergeCells(r,c1,r,c2); };
+  const addBorder = (r,c,b)=>{ const cell = cellAt(r,c); cell.border = Object.assign({}, cell.border||{}, b); };
+  // thin grid inside, medium frame outside
+  const grid = (r1,c1,r2,c2)=>{
+    for(let r=r1;r<=r2;r++) for(let c=c1;c<=c2;c++){
+      addBorder(r,c,{ left: c===c1?M:T, right: c===c2?M:T, top: r===r1?M:T, bottom: r===r2?M:T });
+    }
+  };
+  const frame = (r1,c1,r2,c2)=>{
+    for(let r=r1;r<=r2;r++) for(let c=c1;c<=c2;c++){
+      const b = {};
+      if(c===c1) b.left = M; if(c===c2) b.right = M; if(r===r1) b.top = M; if(r===r2) b.bottom = M;
+      if(Object.keys(b).length) addBorder(r,c,b);
+    }
+  };
+
+  const now = new Date();
+  let rocY = now.getFullYear() - 1911, mon = now.getMonth() + 1;
+  if(month && month !== 'all'){ rocY = parseInt(month.slice(0,4),10) - 1911; mon = parseInt(month.slice(5,7),10); }
+  const owner = (ownerName || '').trim();
+
+  // ---- 抬頭 ----
+  mergeRow(2,2,9); put(2,2,'請    款    單', F(24), {horizontal:'center'}); ws.getRow(2).height = 36;
+  mergeRow(4,2,7); put(4,2, (owner || 'XX股份有限公司') + '　台照', F(20), {}); ws.getRow(4).height = 30;
+  for(let c=2;c<=9;c++) addBorder(4,c,{bottom:M});
+  mergeRow(5,2,9); put(5,2,'1.感謝  貴寶號對本公司的支持與惠顧,特此深表謝意.', F(14,false), {});
+  mergeRow(6,2,9); put(6,2,`2.以下為  貴公司${rocY}年${mon}月份貨款明細,煩請核對後,開具${rocY}年X月XX日以前之票款,敬請配合.`, F(14,false), {});
+  mergeRow(7,2,9); put(7,2,`3.並請於${rocY}年X月X日以前寄出,謝謝合作.`, F(14,false), {});
+  for(let r=5;r<=7;r++) ws.getRow(r).height = 24;
+  mergeRow(8,7,8); put(8,7,'能溢有限公司', F(18), {horizontal:'right'});
+  put(8,9,'  敬上 ', F(14), {}); ws.getRow(8).height = 26;
+
+  // ---- 一、本月請款明細 ----
+  put(10,2,'一.本月請款明細:', F(14), {});
+  for(let c=2;c<=9;c++) addBorder(10,c,{bottom:M});
+  ws.getRow(10).height = 22;
+  const HR = 11;
+  ['NO.','編號','工地名稱:','金額','','合計:','','備註'].forEach((h,i)=>{
+    put(HR,2+i,h,F(14),{horizontal:'center'},{fill:GREEN});
+  });
+  ws.getRow(HR).height = 22;
+  grid(HR,2,HR,9);
+
+  const n = list.length;
+  const L = Math.max(30, n);
+  const first = HR + 1, last = HR + L;
+  const bankLines = ['匯款資料如下：','　　　解款行：玉山銀行   林口分行','　　　帳  號：0886-XXX-XXXXXX','　　　戶  名：能溢有限公司',
+    '　　ATM轉帳銀行代號：   808','　煩請匯款後將匯款單傳真致公司或是來電告知','　會計 張先生 以便沖帳 。      謝謝合作','　　　TEL：0975-463-123'];
+  const bankInline = n <= 20;
+  const bankStart = first + 20;   // 與你的範本相同：清單第 21~28 列的右邊空位
+
+  let sumVal = 0;
+  for(let i=0;i<L;i++){
+    const r = first + i;
+    const e = list[i];
+    put(r,2,i+1,F(12),{horizontal:'center'},{fill:GREEN});
+    const amt = e ? (Number(e.untaxed) || 0) : null;
+    put(r,3, e ? (e.workOrder || '') : '', F(12), {horizontal:'left'});
+    const site = e ? [e.siteName, e.address].filter(Boolean).join('　') : '';
+    put(r,4, bankInline && i>=20 && i<28 ? bankLines[i-20] : site, F(12), {wrapText: !(bankInline && i>=20 && i<28)});
+    put(r,5, amt, F(14,false), {horizontal:'right'}, {numFmt:MONEY_BLANK});
+    put(r,6, null, F(14,false), {});
+    sumVal += amt || 0;
+    put(r,7, {formula:`SUM(E${r}:F${r})`, result: amt||0}, F(14), {horizontal:'right'}, {numFmt:MONEY_BLANK});
+    put(r,8, null, F(14,false), {});
+    put(r,9, e ? (e.item || '') : '', F(12), {horizontal:'center', wrapText:true});
+    // 長地址時加高列
+    let len = 0; for(const ch of site) len += ch.charCodeAt(0) > 255 ? 2 : 1;
+    ws.getRow(r).height = len > 44 ? 36 : 22;
+  }
+  grid(first,2,last,9);
+  if(bankInline){
+    for(let k=0;k<8;k++){
+      cellAt(bankStart+k,4).border = { left:M, right:M, top: k===0?M:undefined, bottom: k===7?M:undefined };
+    }
+  }
+
+  const TR = last + 1;   // 合計(未稅)
+  mergeRow(TR,5,6);
+  put(TR,5,'合計(未稅):',F(16),{horizontal:'right'},{fill:YELLOW});
+  put(TR,7,{formula:`SUM(G${first}:G${last})`, result:sumVal},F(16),{horizontal:'right'},{numFmt:MONEY, fill:YELLOW});
+  put(TR,8,null,F(16),{},{fill:YELLOW}); put(TR,9,null,F(16),{},{fill:YELLOW});
+  frame(TR,5,TR,9);
+  ws.getRow(TR).height = 26;
+
+  let r = TR + 1;
+  if(!bankInline){
+    r += 1;
+    bankLines.forEach((t,i)=>{ put(r+i,4,t,F(12),{wrapText:false}); ws.getRow(r+i).height = 20; });
+    for(let k=0;k<8;k++) cellAt(r+k,4).border = { left:M, right:M, top: k===0?M:undefined, bottom: k===7?M:undefined };
+    r += 8;
+  }
+
+  // ---- 二、發票明細 ----
+  r += 1;
+  put(r,2,'二.發票明細:',F(14),{});
+  for(let c=2;c<=9;c++) addBorder(r,c,{bottom:M});
+  r += 1;
+  const IH = r;
+  ['NO','發票號碼:','買受人:','統一編號:','日期','銷售額','稅額','總計'].forEach((h,i)=>{
+    put(IH,2+i,h,F(14),{horizontal:'center'},{fill:GREEN});
+  });
+  ws.getRow(IH).height = 22;
+  const I1 = IH + 1, I4 = IH + 4;
+  for(let k=0;k<4;k++){
+    const rr = I1 + k;
+    put(rr,2,k+1,F(12),{horizontal:'center'},{fill:GREEN});
+    put(rr,3,null,F(12),{horizontal:'center'});
+    put(rr,4, k===0 ? (owner || '') : null, F(12), {});
+    put(rr,5,null,F(12),{horizontal:'center'});
+    put(rr,6,null,F(12),{horizontal:'center'});
+    if(k===0) put(rr,7,{formula:`G${TR}`, result:sumVal},F(14,false),{horizontal:'right'},{numFmt:MONEY});
+    else put(rr,7,null,F(14,false),{horizontal:'right'},{numFmt:MONEY});
+    const tax = k===0 ? Math.round(sumVal*0.05) : 0;
+    put(rr,8,{formula:`ROUND(G${rr}*5%,0)`, result:tax},F(14),{horizontal:'right'},{numFmt:MONEY});
+    put(rr,9,{formula:`G${rr}+H${rr}`, result:(k===0?sumVal:0)+tax},F(14),{horizontal:'right'},{numFmt:MONEY});
+    ws.getRow(rr).height = 22;
+  }
+  grid(IH,2,I4,9);
+  const TXR = I4 + 1;
+  put(TXR,6,'合計稅額:',F(16),{horizontal:'center'},{fill:YELLOW});
+  put(TXR,7,null,F(16),{},{fill:YELLOW});
+  put(TXR,8,{formula:`SUM(H${I1}:H${I4})`, result:Math.round(sumVal*0.05)},F(16),{horizontal:'right'},{numFmt:MONEY, fill:YELLOW});
+  frame(TXR,6,TXR,8);
+  ws.getRow(TXR).height = 26;
+
+  // ---- 總計區 + 附件 ----
+  const S = TXR + 3;
+  const tax = Math.round(sumVal*0.05);
+  const rows = [
+    ['本期應收貨款：', {formula:`G${TR}`, result:sumVal}],
+    ['營  業  稅：', {formula:`H${TXR}`, result:tax}],
+    ['預收款(訂金):', null],
+    ['上 期  未 收 款：', null],
+    ['總     計   ：', {formula:`E${S}+E${S+1}-E${S+2}+E${S+3}`, result:sumVal+tax}]
+  ];
+  rows.forEach((rw,i)=>{
+    const rr = S + i, isTotal = i===4;
+    mergeRow(rr,3,4);
+    put(rr,3,rw[0],F(18),{horizontal:'left'},{fill: isTotal?YELLOW:undefined});
+    put(rr,5,rw[1],F(18,isTotal),{horizontal:'right'},{numFmt:MONEY_BLANK, fill:(i===0||i===1||isTotal)?YELLOW:undefined});
+    ws.getRow(rr).height = 30;
+  });
+  grid(S,3,S+4,5);
+  put(S,7,'附件:',F(14),{horizontal:'left'});
+  put(S+1,7,'1.請款明細:   1  份',F(14),{});
+  put(S+2,7,'2.發票: 1  份',F(14),{});
+  put(S+3,7,'3.回郵掛號信封乙封',F(14),{});
+
+  // ---- 列印設定 ----
+  ws.pageSetup = { paperSize:9, orientation:'portrait', fitToPage:true, fitToWidth:1, fitToHeight: L<=30 ? 1 : 0,
+    horizontalCentered:true, margins:{left:0.4,right:0.4,top:0.5,bottom:0.5,header:0.3,footer:0.3},
+    printArea:`B2:I${S+4}` };
+  return ws;
+}
+function addBillSheets(wb, sorted, ownerScope, month, paidMode){
+  const unpaid = sorted.filter(e=> paidMode==='paid' ? e.paid : !e.paid);
+  if(ownerScope.startsWith('owner:')){
+    const name = ownerScope.slice(6);
+    buildBillSheet(wb, '請款單', name==='__none__' ? '' : name, unpaid, month);
+    return 1;
+  }
+  const keys = [];
+  unpaid.forEach(e=>{ const k = ownerKey(e); if(!keys.includes(k)) keys.push(k); });
+  if(keys.length===0){ buildBillSheet(wb, '請款單', '', [], month); return 1; }
+  if(keys.length===1){
+    const k = keys[0];
+    buildBillSheet(wb, '請款單', k===NO_OWNER_LABEL ? '' : k, unpaid, month);
+    return 1;
+  }
+  keys.forEach(k=>{
+    buildBillSheet(wb, '請款單-'+k, k===NO_OWNER_LABEL ? '' : k, unpaid.filter(e=>ownerKey(e)===k), month);
+  });
+  return keys.length;
+}
+
+async function exportExcel(sortMode, ownerScope, opts){
+  opts = opts || {};
+  const optMonth = opts.month || 'all', optPaid = opts.paid || 'all';
   sortMode = sortMode || 'date_asc';
   ownerScope = ownerScope || 'all';
   if(entries.length===0){ showToast('目前沒有資料可匯出'); return; }
@@ -1630,7 +1857,12 @@ async function exportExcel(sortMode, ownerScope){
   }else if(ownerScope === 'split'){
     scopeLabel = '各業主分開計算';
   }
-  if(source.length===0){ showToast('這個範圍內沒有資料可匯出'); return; }
+  if(optMonth !== 'all') source = source.filter(e => (e.date||'').slice(0,7) === optMonth);
+  if(optPaid === 'paid') source = source.filter(e => e.paid);
+  else if(optPaid === 'unpaid') source = source.filter(e => !e.paid);
+  if(optMonth !== 'all') scopeLabel = (scopeLabel ? scopeLabel + '_' : '') + optMonth;
+  if(optPaid !== 'all') scopeLabel = (scopeLabel ? scopeLabel + '_' : '') + (optPaid==='paid' ? '已請款' : '未請款');
+  if(source.length===0){ showToast('這個條件下沒有資料可匯出'); return; }
 
   showToast('準備 Excel 中，請稍候...');
   try{ await loadExcelJS(); }
@@ -1806,6 +2038,33 @@ async function exportExcel(sortMode, ownerScope){
   ws2.columns.forEach((col,idx)=>{ col.width = widths2[idx] || 12; });
   styleSheet(ws2, FONT, 'FFF3DDAF', totalRow2.number, subtotalRowNumbers);
 
+  // 會計頁的數字：加千分位、靠右對齊（文字、日期、標題維持置中）
+  const MONEY_COLS = [MATERIAL_COL, LABOR_COL, UNTAXED_COL, TAX_COL, TAXED_COL, WORKERPAY_COL, PROFIT_COL];
+  const RIGHT_ALIGN = { vertical:'middle', horizontal:'right', wrapText:true };
+  for(let r = 2; r <= ws2.rowCount; r++){
+    const row = ws2.getRow(r);
+    MONEY_COLS.forEach(c => {
+      const cell = row.getCell(c);
+      if(typeof cell.value === 'number'){
+        cell.numFmt = Number.isInteger(cell.value) ? '#,##0' : '#,##0.00';
+        cell.alignment = RIGHT_ALIGN;
+      }
+    });
+    const hcCell = row.getCell(HEADCOUNT_COL);
+    if(typeof hcCell.value === 'number'){
+      hcCell.numFmt = Number.isInteger(hcCell.value) ? '#,##0' : '#,##0.0#';
+      hcCell.alignment = RIGHT_ALIGN;
+    }
+    const marginCell = row.getCell(MARGIN_COL);
+    if(typeof marginCell.value === 'number'){
+      marginCell.numFmt = '0.0%';
+      marginCell.alignment = RIGHT_ALIGN;
+    }
+  }
+
+  // 第三個工作表：請款單（未請款案件自動帶入，可直接列印）
+  const billCount = addBillSheets(wb, sorted, ownerScope, optMonth, optPaid);
+
   const buffer = await wb.xlsx.writeBuffer();
   const blob = new Blob([buffer], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
   const url = URL.createObjectURL(blob);
@@ -1814,7 +2073,7 @@ async function exportExcel(sortMode, ownerScope){
   a.href = url; a.download = `工程請款明細${safeScope ? '_' + safeScope : ''}_${todayStr()}.xlsx`;
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
   URL.revokeObjectURL(url);
-  showToast('Excel 已下載（工程進度 + 會計 兩個工作表）');
+  showToast(billCount>1 ? `Excel 已下載（工程進度 + 會計 + ${billCount} 張請款單）` : 'Excel 已下載（工程進度 + 會計 + 請款單）');
 }
 
 /* ---------------- per-entry photo ZIP download ---------------- */
