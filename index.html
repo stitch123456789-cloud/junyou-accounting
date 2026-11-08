@@ -241,6 +241,25 @@
   /* ---------- 標題列：公司名稱 + 資料櫃按鈕 ---------- */
   .title-row{display:flex;align-items:center;justify-content:space-between;gap:12px;}
   .lib-btn{flex:0 0 auto;background:rgba(255,255,255,0.12);border:1.5px solid rgba(255,255,255,0.4);color:#fff;font-weight:700;font-size:13px;padding:8px 14px;border-radius:999px;}
+  .hd-btns{display:flex;gap:6px;flex:0 0 auto;}
+  .hd-btns .lib-btn{padding:8px 11px;font-size:12.5px;}
+  .led-sum{border-radius:var(--radius);padding:10px 12px;margin-bottom:8px;border:1.5px solid var(--border);background:#fff;}
+  .led-sum.out{border-left:5px solid var(--red);}
+  .led-sum.in{border-left:5px solid var(--green);}
+  .led-sum-h{font-size:12.5px;font-weight:800;color:var(--blueprint-700);margin-bottom:6px;}
+  .led-sum-g,.led-amts{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;}
+  .led-sum-g > div,.led-amts > div{min-width:0;}
+  .led-sum-g span,.led-amts span{display:block;font-size:11px;color:var(--ink-soft);}
+  .led-sum-g b,.led-amts b{font-size:14px;word-break:break-all;}
+  .led-tax{font-size:13px;margin:0 2px 10px;color:var(--ink);}
+  .led-tax span{color:var(--ink-soft);font-size:12px;}
+  .led-card{background:#fff;border:1.5px solid var(--border);border-radius:var(--radius);padding:12px 14px;margin-bottom:10px;}
+  .led-card.out{border-left:5px solid var(--red);}
+  .led-card.in{border-left:5px solid var(--green);}
+  .led-meta{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:var(--ink-soft);margin:4px 0 6px;}
+  .led-small{font-size:11.5px;font-weight:400;color:var(--ink-soft);}
+  .led-amts{margin:8px 0;padding:8px 10px;background:var(--paper-dim);border-radius:8px;}
+  .led-dup{font-size:12.5px;color:var(--red);background:var(--red-bg);border-radius:8px;padding:8px 10px;margin:-4px 0 12px;}
   .lib-btn.active{background:var(--amber);border-color:var(--amber);color:var(--blueprint-900);}
 
   /* ---------- 資料櫃 ---------- */
@@ -285,7 +304,10 @@
   <div class="eyebrow">工程請款登錄 · 現場登錄</div>
   <div class="title-row">
     <h1>能溢有限公司</h1>
-    <button class="lib-btn" id="libBtn" onclick="switchTab('library')">📁 資料櫃</button>
+    <div class="hd-btns">
+      <button class="lib-btn" id="libBtn" onclick="switchTab('library')">📁 資料櫃</button>
+      <button class="lib-btn" id="ledBtn" onclick="switchTab('ledger')">🧾 記帳</button>
+    </div>
   </div>
   <div class="sub">派工單 → 請款明細 · 團隊共用</div>
   <div class="totals-bar" id="totalsBar"></div>
@@ -304,6 +326,7 @@
   <div id="viewAdd"></div>
   <div id="viewList" style="display:none;"></div>
   <div id="viewLibrary" style="display:none;"></div>
+  <div id="viewLedger" style="display:none;"></div>
 </main>
 
 <div class="toast" id="toast"></div>
@@ -2570,17 +2593,478 @@ async function libDelete(id){
   showToast('已刪除');
 }
 
+/* ================= 記帳系統 ================= */
+const LED_KEY = 'ledger-items';
+const LED_CATS = ['材料','工資','油資','工具','其他'];
+const LED_TYPES = { out:'支出（進項）', in:'收入（銷項）' };
+let ledgerItems = [];
+let ledMode = 'list';   // 'list' | 'edit'
+let ledDraft = null;
+let ledF = { month:'all', type:'all', cat:'all', vendor:'all', site:'all' };
+
+async function loadLedger(){
+  const v = await kvGet(LED_KEY);
+  ledgerItems = Array.isArray(v) ? v : [];
+}
+async function ledMutate(fn){
+  try{
+    const v = await kvGet(LED_KEY);
+    if(Array.isArray(v)) ledgerItems = v;
+  }catch(e){ /* 讀不到就用本機現有的 */ }
+  fn(ledgerItems);
+  await kvSet(LED_KEY, ledgerItems);
+}
+function ledToday(){
+  const d = new Date();
+  return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+}
+function ledMonthLabel(m){ return m.slice(0,4) + '年' + parseInt(m.slice(5,7),10) + '月'; }
+function ledSiteName(it){
+  const e = it.siteId ? entries.find(x => x.id === it.siteId) : null;
+  return e ? (e.siteName || '') : (it.siteName || '');
+}
+function ledNum(v){ const n = parseFloat(String(v).replace(/,/g,'')); return isNaN(n) ? 0 : n; }
+function ledNormInvoice(s){ return String(s||'').toUpperCase().replace(/[\s\-]/g,''); }
+function ledFmtInvoice(s){ const n = ledNormInvoice(s); return /^[A-Z]{2}\d{8}$/.test(n) ? n.slice(0,2) + '-' + n.slice(2) : n; }
+
+/* ----- 清單畫面 ----- */
+function renderLedger(){
+  const root = document.getElementById('viewLedger');
+  if(!root) return;
+  if(!root.dataset.built){
+    root.innerHTML = `
+      <div id="ledListWrap">
+        <div class="lib-head">
+          <div>
+            <div class="lib-title">🧾 記帳</div>
+            <div class="lib-sub">發票・收據・進項／銷項</div>
+          </div>
+          <button class="btn-primary lib-add" onclick="ledStartNew()">＋ 新增</button>
+        </div>
+        <div class="list-toolbar">
+          <input type="text" id="ledSearch" placeholder="搜尋廠商 / 發票號碼 / 摘要 / 案場" oninput="renderLedItems()">
+        </div>
+        <div id="ledFilters"></div>
+        <div id="ledSummary"></div>
+        <div id="ledItems"></div>
+      </div>
+      <div id="ledEditWrap" style="display:none;"></div>`;
+    root.dataset.built = '1';
+  }
+  document.getElementById('ledListWrap').style.display = ledMode === 'list' ? 'block' : 'none';
+  document.getElementById('ledEditWrap').style.display = ledMode === 'edit' ? 'block' : 'none';
+  if(ledMode === 'list'){ renderLedFilters(); renderLedItems(); }
+}
+function renderLedFilters(){
+  const el = document.getElementById('ledFilters');
+  if(!el) return;
+  const months = [...new Set(ledgerItems.map(i => (i.date||'').slice(0,7)).filter(Boolean))].sort().reverse();
+  const vendors = [...new Set(ledgerItems.map(i => (i.vendor||'').trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'zh-Hant'));
+  const siteIds = [...new Set(ledgerItems.map(i => i.siteId).filter(Boolean))];
+  const sites = siteIds.map(id => ({id, name: ledSiteName({siteId:id})})).filter(s => s.name);
+  const opt = (v, label, cur) => `<option value="${escAttr(v)}" ${cur===v?'selected':''}>${escHtml(label)}</option>`;
+  el.innerHTML = `
+    <div class="lib-cats">
+      ${['all','out','in'].map(t => `<button class="lib-cat-btn ${ledF.type===t?'active':''}" onclick="ledSetF('type','${t}')">${t==='all'?'全部':LED_TYPES[t]}</button>`).join('')}
+    </div>
+    <div class="row2" style="margin-bottom:8px;">
+      <select onchange="ledSetF('month',this.value)">${opt('all','全部月份',ledF.month)}${months.map(m=>opt(m,ledMonthLabel(m),ledF.month)).join('')}</select>
+      <select onchange="ledSetF('cat',this.value)">${opt('all','全部分類',ledF.cat)}${LED_CATS.map(c=>opt(c,c,ledF.cat)).join('')}</select>
+    </div>
+    <div class="row2" style="margin-bottom:12px;">
+      <select onchange="ledSetF('vendor',this.value)">${opt('all','全部廠商',ledF.vendor)}${vendors.map(v=>opt(v,v,ledF.vendor)).join('')}</select>
+      <select onchange="ledSetF('site',this.value)">${opt('all','全部案場',ledF.site)}${opt('__none__','未關聯案場',ledF.site)}${sites.map(s=>opt(s.id,s.name,ledF.site)).join('')}</select>
+    </div>`;
+}
+function ledSetF(k, v){ ledF[k] = v; renderLedFilters(); renderLedItems(); }
+function ledFiltered(){
+  const q = ((document.getElementById('ledSearch')||{}).value || '').trim().toLowerCase();
+  return ledgerItems
+    .filter(i => ledF.type === 'all' || i.type === ledF.type)
+    .filter(i => ledF.month === 'all' || (i.date||'').slice(0,7) === ledF.month)
+    .filter(i => ledF.cat === 'all' || i.category === ledF.cat)
+    .filter(i => ledF.vendor === 'all' || (i.vendor||'').trim() === ledF.vendor)
+    .filter(i => ledF.site === 'all' || (ledF.site === '__none__' ? !i.siteId : i.siteId === ledF.site))
+    .filter(i => !q || [i.vendor, i.invoiceNo, i.memo, i.taxId, ledSiteName(i)].join(' ').toLowerCase().includes(q))
+    .sort((a,b) => (b.date||'').localeCompare(a.date||'') || (b.createdAt||0) - (a.createdAt||0));
+}
+function ledSum(list){
+  return list.reduce((t,i)=>({ untaxed:t.untaxed+(Number(i.untaxed)||0), tax:t.tax+(Number(i.tax)||0), total:t.total+(Number(i.total)||0) }), {untaxed:0,tax:0,total:0});
+}
+function renderLedItems(){
+  const el = document.getElementById('ledItems');
+  const sm = document.getElementById('ledSummary');
+  if(!el || !sm) return;
+  const list = ledFiltered();
+  const out = ledSum(list.filter(i=>i.type==='out')), inc = ledSum(list.filter(i=>i.type==='in'));
+  const hasOut = list.some(i=>i.type==='out'), hasIn = list.some(i=>i.type==='in');
+  const row = (label, s, cls) => `
+    <div class="led-sum ${cls}">
+      <div class="led-sum-h">${label}</div>
+      <div class="led-sum-g">
+        <div><span>未稅</span><b class="mono">$${fmtMoney(s.untaxed)}</b></div>
+        <div><span>稅金</span><b class="mono">$${fmtMoney(s.tax)}</b></div>
+        <div><span>總計</span><b class="mono">$${fmtMoney(s.total)}</b></div>
+      </div>
+    </div>`;
+  let html = '';
+  if(hasOut) html += row(`支出（進項）${list.filter(i=>i.type==='out').length} 筆`, out, 'out');
+  if(hasIn) html += row(`收入（銷項）${list.filter(i=>i.type==='in').length} 筆`, inc, 'in');
+  if(hasOut && hasIn){
+    const diff = inc.tax - out.tax;
+    html += `<div class="led-tax">銷項稅 − 進項稅 = <b class="mono">${diff<0?'-':''}$${fmtMoney(Math.abs(diff))}</b> <span>${diff>=0?'（應繳營業稅）':'（留抵）'}</span></div>`;
+  }
+  if(list.length) html += `<button class="btn-ghost" style="width:100%;margin-bottom:12px;" onclick="ledExport()">📊 匯出目前篩選結果（Excel）</button>`;
+  sm.innerHTML = html;
+  if(list.length === 0){
+    el.innerHTML = `<div class="empty"><div class="big">🧾</div>${ledgerItems.length===0 ? '還沒有任何帳目，點右上角「＋ 新增」開始記帳。' : '找不到符合的帳目。'}</div>`;
+    return;
+  }
+  el.innerHTML = list.map(renderLedCard).join('');
+}
+function renderLedCard(it){
+  const site = ledSiteName(it);
+  const imgs = (it.photos || []);
+  return `
+    <div class="led-card ${it.type==='in'?'in':'out'}">
+      <div class="lib-card-head">
+        <span class="lib-cat">${escHtml(it.category || '其他')}</span>
+        <span class="lib-date">${escHtml(it.date || '')}</span>
+      </div>
+      <div class="lib-card-title">${escHtml(it.vendor || '（未填廠商）')}${it.taxId ? ` <span class="led-small">統編 ${escHtml(it.taxId)}</span>` : ''}</div>
+      <div class="led-meta">
+        ${it.invoiceNo ? `<span class="mono">🧾 ${escHtml(ledFmtInvoice(it.invoiceNo))}</span>` : '<span>無發票號碼</span>'}
+        ${site ? `<span>🏗️ ${escHtml(site)}</span>` : ''}
+        ${it.taxFree ? '<span>免稅</span>' : ''}
+        <span>${LED_TYPES[it.type] || ''}</span>
+      </div>
+      ${it.memo ? `<div class="lib-text">${escHtml(it.memo)}</div>` : ''}
+      <div class="led-amts">
+        <div><span>未稅</span><b class="mono">$${fmtMoney(it.untaxed)}</b></div>
+        <div><span>稅金</span><b class="mono">$${fmtMoney(it.tax)}</b></div>
+        <div><span>總計</span><b class="mono">$${fmtMoney(it.total)}</b></div>
+      </div>
+      ${imgs.length ? `<div class="lib-imgs">${imgs.map(p => `<img src="${p.url}" onclick="openLightbox('${p.url}')">`).join('')}</div>` : ''}
+      <div class="lib-actions">
+        <button class="icon-btn edit" onclick="ledStartEdit('${it.id}')">✏️ 編輯</button>
+        <button class="icon-btn danger" onclick="ledDelete('${it.id}')">🗑️ 刪除</button>
+      </div>
+    </div>`;
+}
+
+/* ----- 新增 / 編輯 ----- */
+function ledNewDraft(){
+  return { id:'g'+uid(), isNew:true, createdAt:0, type:'out', date:ledToday(), vendor:'', taxId:'', invoiceNo:'', category:'材料',
+    siteId:'', taxFree:false, untaxed:'', tax:'', total:'', memo:'', photos:[], newPaths:[], removedPaths:[] };
+}
+function ledStartNew(){ ledDraft = ledNewDraft(); ledShowEditor(); }
+function ledStartEdit(id){
+  const it = ledgerItems.find(x => x.id === id);
+  if(!it) return;
+  ledDraft = { id:it.id, isNew:false, createdAt:it.createdAt||0, type:it.type||'out', date:it.date||ledToday(), vendor:it.vendor||'', taxId:it.taxId||'',
+    invoiceNo:it.invoiceNo||'', category:it.category||'其他', siteId:it.siteId||'', taxFree:!!it.taxFree,
+    untaxed: it.untaxed ?? '', tax: it.tax ?? '', total: it.total ?? '', memo:it.memo||'',
+    photos:(it.photos||[]).map(p=>({...p})), newPaths:[], removedPaths:[] };
+  ledShowEditor();
+}
+function ledShowEditor(){
+  ledMode = 'edit';
+  renderLedger();
+  document.getElementById('ledEditWrap').innerHTML = renderLedEditor();
+  window.scrollTo({ top:0, behavior:'smooth' });
+}
+function renderLedEditor(){
+  const d = ledDraft;
+  const vendors = [...new Set(ledgerItems.map(i => (i.vendor||'').trim()).filter(Boolean))];
+  const siteOpts = entries.slice().sort((a,b)=>(b.date||'').localeCompare(a.date||''))
+    .map(e => `<option value="${e.id}" ${d.siteId===e.id?'selected':''}>${escHtml(e.siteName||'（未命名）')}${e.owner?'（'+escHtml(e.owner)+'）':''}</option>`).join('');
+  return `
+    <div class="card">
+      <p class="card-title"><span class="tag">${d.isNew?'NEW':'EDIT'}</span>${d.isNew?'新增帳目':'編輯帳目'}</p>
+      <div class="field">
+        <label>類型</label>
+        <div class="lib-cats" style="margin-bottom:0;">
+          <button type="button" class="lib-cat-btn ${d.type==='out'?'active':''}" id="led_t_out" onclick="ledPickType('out')">${LED_TYPES.out}</button>
+          <button type="button" class="lib-cat-btn ${d.type==='in'?'active':''}" id="led_t_in" onclick="ledPickType('in')">${LED_TYPES.in}</button>
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field"><label>日期</label><input type="date" id="led_date" value="${escAttr(d.date)}"></div>
+        <div class="field"><label>分類</label>
+          <select id="led_cat">${LED_CATS.map(c=>`<option value="${c}" ${d.category===c?'selected':''}>${c}</option>`).join('')}</select>
+        </div>
+      </div>
+      <div class="field">
+        <label>廠商</label>
+        <input type="text" id="led_vendor" list="led_vendor_list" placeholder="例：大同五金行" value="${escAttr(d.vendor)}" onchange="ledVendorPicked()">
+        <datalist id="led_vendor_list">${vendors.map(v=>`<option value="${escAttr(v)}">`).join('')}</datalist>
+      </div>
+      <div class="row2">
+        <div class="field"><label>統一編號<span class="hint">選填</span></label>
+          <input type="text" inputmode="numeric" maxlength="8" id="led_taxId" class="mono" placeholder="8碼" value="${escAttr(d.taxId)}"></div>
+        <div class="field"><label>發票號碼</label>
+          <input type="text" id="led_inv" class="mono" maxlength="12" placeholder="AB-12345678" value="${escAttr(ledFmtInvoice(d.invoiceNo))}" onblur="ledCheckDup()"></div>
+      </div>
+      <div id="led_dup" class="led-dup" style="display:none;"></div>
+      <div class="field">
+        <label>關聯案場<span class="hint">選填・記到哪個案場的成本</span></label>
+        <select id="led_site"><option value="">不關聯</option>${siteOpts}</select>
+      </div>
+      <div class="field" style="margin-bottom:6px;">
+        <label style="display:flex;align-items:center;gap:8px;"><input type="checkbox" id="led_free" ${d.taxFree?'checked':''} onchange="ledCalc('free')" style="width:auto;"> 免稅／無發票（稅金 0）</label>
+      </div>
+      <div class="amt-box">
+        <div class="row2">
+          <div class="field"><label>金額（未稅）</label><input type="text" inputmode="decimal" id="led_un" class="mono" value="${escAttr(d.untaxed)}" oninput="ledCalc('un')"></div>
+          <div class="field"><label>稅金</label><input type="text" inputmode="decimal" id="led_tax" class="mono" value="${escAttr(d.tax)}" oninput="ledCalc('tax')"></div>
+        </div>
+        <div class="field" style="margin-top:8px;"><label>總計（含稅）<span class="hint">只有含稅金額時，直接填這格會自動反推</span></label>
+          <input type="text" inputmode="decimal" id="led_total" class="mono" value="${escAttr(d.total)}" oninput="ledCalc('total')"></div>
+      </div>
+      <div class="field">
+        <label>摘要（明細）</label>
+        <textarea id="led_memo" rows="3" placeholder="例：電纜線 5.5mm² 100m、PVC 管">${escHtml(d.memo)}</textarea>
+      </div>
+      <div class="field">
+        <label>發票／收據照片<span class="hint">選填</span></label>
+        <div id="ledPhotos">${renderLedPhotos()}</div>
+        <div class="lib-upload-row">
+          <label class="btn-upload">📷 加照片<input type="file" accept="image/*" multiple onchange="ledHandleFiles(this)"></label>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button class="btn-primary" onclick="ledSave()">儲存</button>
+        <button class="btn-ghost" onclick="ledCancel()">取消</button>
+      </div>
+    </div>`;
+}
+function renderLedPhotos(){
+  const ps = ledDraft ? ledDraft.photos : [];
+  if(ps.length === 0) return `<div class="photo-none" style="margin-bottom:4px;">尚未加入照片</div>`;
+  return `<div class="photo-grid" style="margin-bottom:8px;">${ps.map((p,i)=>`
+    <div class="photo-thumb"><img src="${p.url}" onclick="openLightbox('${p.url}')"><div class="rm" onclick="ledRemovePhoto(${i})">✕</div></div>`).join('')}</div>`;
+}
+function ledPickType(t){
+  if(!ledDraft) return;
+  ledDraft.type = t;
+  document.getElementById('led_t_out').classList.toggle('active', t==='out');
+  document.getElementById('led_t_in').classList.toggle('active', t==='in');
+}
+function ledVendorPicked(){
+  const v = (document.getElementById('led_vendor').value || '').trim();
+  if(!v) return;
+  const last = ledgerItems.filter(i => (i.vendor||'').trim() === v).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0))[0];
+  if(!last) return;
+  const tid = document.getElementById('led_taxId');
+  if(tid && !tid.value.trim() && last.taxId) tid.value = last.taxId;
+  if(ledDraft && ledDraft.isNew && last.category) document.getElementById('led_cat').value = last.category;
+}
+function ledCheckDup(){
+  const inp = document.getElementById('led_inv'), box = document.getElementById('led_dup');
+  if(!inp || !box) return false;
+  const n = ledNormInvoice(inp.value);
+  inp.value = ledFmtInvoice(n);
+  box.style.display = 'none';
+  if(!n) return false;
+  let msg = '';
+  if(!/^[A-Z]{2}\d{8}$/.test(n)) msg = '發票號碼格式通常是 2 個英文字母＋8 位數字（例：AB-12345678），請確認。';
+  const dup = ledgerItems.find(i => i.id !== (ledDraft && ledDraft.id) && ledNormInvoice(i.invoiceNo) === n);
+  if(dup) msg = `⚠️ 這個發票號碼已經記過了（${dup.date || ''} ${dup.vendor || ''}），請確認有沒有重複。`;
+  if(msg){ box.textContent = msg; box.style.display = 'block'; }
+  return !!dup;
+}
+// 金額連動：未稅→算稅金與總計；總計→反推未稅與稅金；稅金手改→總計跟著變
+function ledCalc(src){
+  const g = id => document.getElementById(id);
+  const free = g('led_free').checked;
+  let un = ledNum(g('led_un').value), tax = ledNum(g('led_tax').value), total = ledNum(g('led_total').value);
+  if(src === 'free' || src === 'un'){
+    if(g('led_un').value.trim() === '' && src === 'un'){ g('led_tax').value = ''; g('led_total').value = ''; return; }
+    tax = free ? 0 : Math.round(un * 0.05);
+    total = un + tax;
+    g('led_tax').value = tax; g('led_total').value = total;
+  }else if(src === 'total'){
+    if(g('led_total').value.trim() === ''){ g('led_un').value = ''; g('led_tax').value = ''; return; }
+    un = free ? total : Math.round(total / 1.05);
+    tax = total - un;
+    g('led_un').value = un; g('led_tax').value = tax;
+  }else if(src === 'tax'){
+    total = un + tax;
+    g('led_total').value = total;
+  }
+}
+function ledSyncDraft(){
+  if(!ledDraft) return;
+  const v = id => { const el = document.getElementById(id); return el ? el.value : null; };
+  const set = (k, val) => { if(val !== null) ledDraft[k] = val; };
+  set('date', v('led_date')); set('category', v('led_cat')); set('vendor', v('led_vendor')); set('taxId', v('led_taxId'));
+  set('invoiceNo', v('led_inv')); set('siteId', v('led_site')); set('untaxed', v('led_un')); set('tax', v('led_tax'));
+  set('total', v('led_total')); set('memo', v('led_memo'));
+  const f = document.getElementById('led_free'); if(f) ledDraft.taxFree = f.checked;
+}
+
+/* ----- 照片 ----- */
+async function ledHandleFiles(input){
+  ledSyncDraft();
+  const files = Array.from(input.files || []);
+  input.value = '';
+  if(files.length === 0 || !ledDraft) return;
+  let done = 0;
+  showToast(`上傳中... (0/${files.length})`);
+  for(const f of files){
+    try{
+      let body = f;
+      try{ body = await compressImageToBlob(f, 1800, 0.82); }catch(e){ body = f; }
+      const path = `ledger/${ledDraft.id}/${Date.now()}_${Math.random().toString(36).slice(2,7)}.jpg`;
+      const { error } = await sb.storage.from(PHOTOS_BUCKET).upload(path, body, { contentType:'image/jpeg', upsert:false });
+      if(error) throw error;
+      const { data } = sb.storage.from(PHOTOS_BUCKET).getPublicUrl(path);
+      ledDraft.photos.push({ url:data.publicUrl, path });
+      ledDraft.newPaths.push(path);
+      done++;
+      const el = document.getElementById('ledPhotos'); if(el) el.innerHTML = renderLedPhotos();
+      showToast(`上傳中... (${done}/${files.length})`);
+    }catch(err){ showToast(`「${f.name}」上傳失敗，請檢查網路`); }
+  }
+  if(done > 0) showToast(`已上傳 ${done} 張照片`);
+}
+function ledRemovePhoto(idx){
+  ledSyncDraft();
+  if(!ledDraft) return;
+  const p = ledDraft.photos[idx];
+  if(!p) return;
+  ledDraft.photos.splice(idx, 1);
+  const np = ledDraft.newPaths.indexOf(p.path);
+  if(np > -1){ ledDraft.newPaths.splice(np, 1); deleteStoredPhotos([p.path]); }
+  else ledDraft.removedPaths.push(p.path);
+  const el = document.getElementById('ledPhotos'); if(el) el.innerHTML = renderLedPhotos();
+}
+
+/* ----- 儲存 / 取消 / 刪除 ----- */
+async function ledSave(){
+  ledSyncDraft();
+  const d = ledDraft;
+  if(!d) return;
+  if(!d.date){ showToast('請選擇日期'); return; }
+  if(!d.vendor.trim()){ showToast('請填寫廠商'); return; }
+  let un = ledNum(d.untaxed), tax = ledNum(d.tax), total = ledNum(d.total);
+  if(String(d.total).trim() === '' && String(d.untaxed).trim() === ''){ showToast('請填寫金額'); return; }
+  if(String(d.untaxed).trim() === '' ) { un = d.taxFree ? total : Math.round(total/1.05); tax = total - un; }
+  if(String(d.total).trim() === '') total = un + tax;
+  const inv = ledNormInvoice(d.invoiceNo);
+  if(inv){
+    const dup = ledgerItems.find(i => i.id !== d.id && ledNormInvoice(i.invoiceNo) === inv);
+    if(dup){
+      const ok = await showConfirm(`發票號碼 ${ledFmtInvoice(inv)} 已經記過了（${dup.date||''} ${dup.vendor||''}），還要儲存嗎？`);
+      if(!ok) return;
+    }
+  }
+  const site = d.siteId ? entries.find(x => x.id === d.siteId) : null;
+  const now = Date.now();
+  const item = {
+    id:d.id, createdAt:d.createdAt || now, updatedAt:now,
+    type:d.type, date:d.date, vendor:d.vendor.trim(), taxId:d.taxId.trim(), invoiceNo:inv,
+    category:d.category, siteId:d.siteId || '', siteName: site ? (site.siteName||'') : '',
+    taxFree:!!d.taxFree, untaxed:un, tax:tax, total:total, memo:d.memo.trim(), photos:d.photos
+  };
+  try{
+    await ledMutate(list => {
+      const i = list.findIndex(x => x.id === item.id);
+      if(i > -1) list[i] = item; else list.push(item);
+    });
+  }catch(e){ showToast('儲存失敗，請檢查網路連線'); return; }
+  await deleteStoredPhotos(d.removedPaths);
+  ledDraft = null; ledMode = 'list';
+  renderLedger();
+  showToast('已儲存');
+}
+async function ledCancel(){
+  if(ledDraft) await deleteStoredPhotos(ledDraft.newPaths);
+  ledDraft = null; ledMode = 'list';
+  renderLedger();
+}
+async function ledDelete(id){
+  const it = ledgerItems.find(x => x.id === id);
+  if(!it) return;
+  const ok = await showConfirm('確定要刪除這筆帳目嗎？照片也會一併刪除，此動作無法復原。');
+  if(!ok) return;
+  try{
+    await ledMutate(list => { const i = list.findIndex(x => x.id === id); if(i > -1) list.splice(i, 1); });
+  }catch(e){ showToast('刪除失敗，請檢查網路連線'); return; }
+  await deleteStoredPhotos((it.photos||[]).map(p=>p.path).filter(Boolean));
+  renderLedger();
+  showToast('已刪除');
+}
+
+/* ----- 匯出 Excel（依目前篩選結果） ----- */
+async function ledExport(){
+  const list = ledFiltered().slice().sort((a,b)=>(a.date||'').localeCompare(b.date||'') || (a.createdAt||0)-(b.createdAt||0));
+  if(list.length === 0){ showToast('沒有資料可匯出'); return; }
+  showToast('準備 Excel 中，請稍候...');
+  try{ await loadExcelJS(); }catch(e){ showToast('Excel 元件載入失敗，請檢查網路連線'); return; }
+  const FONT = { name:'標楷體', size:11 };
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('記帳');
+  const headers = ['項次','日期','類型','廠商','統一編號','發票號碼','分類','案場','摘要(明細)','金額(未稅)','稅金','總計'];
+  ws.addRow(headers);
+  list.forEach((it,i)=>{
+    ws.addRow([i+1, it.date||'', LED_TYPES[it.type]||'', it.vendor||'', it.taxId||'', ledFmtInvoice(it.invoiceNo), it.category||'', ledSiteName(it), it.memo||'',
+      Number(it.untaxed)||0, Number(it.tax)||0, Number(it.total)||0]);
+  });
+  const out = ledSum(list.filter(i=>i.type==='out')), inc = ledSum(list.filter(i=>i.type==='in'));
+  const sumRows = [];
+  const addSum = (label, s) => { const r = ws.addRow(['','','','','','','','',label, s.untaxed, s.tax, s.total]); sumRows.push(r.number); ws.mergeCells(r.number,1,r.number,9); r.getCell(1).value = label; };
+  if(list.some(i=>i.type==='out')) addSum('支出（進項）合計', out);
+  if(list.some(i=>i.type==='in')) addSum('收入（銷項）合計', inc);
+  if(list.some(i=>i.type==='out') && list.some(i=>i.type==='in')){
+    const r = ws.addRow(['','','','','','','','','銷項稅 − 進項稅（正數應繳、負數留抵）','','', inc.tax - out.tax]);
+    sumRows.push(r.number); ws.mergeCells(r.number,1,r.number,11); r.getCell(1).value = '銷項稅 − 進項稅（正數應繳、負數留抵）';
+  }
+  const thin = {style:'thin', color:{argb:'FF444444'}};
+  const widths = [6,11,14,18,11,15,8,20,30,13,11,13];
+  ws.columns.forEach((c,i)=>{ c.width = widths[i] || 12; });
+  const lastRow = ws.rowCount;
+  for(let r=1; r<=lastRow; r++){
+    const row = ws.getRow(r);
+    for(let c=1; c<=headers.length; c++){
+      const cell = row.getCell(c);
+      cell.font = Object.assign({}, FONT, (r===1 || sumRows.includes(r)) ? {bold:true} : {});
+      cell.border = { top:thin, left:thin, bottom:thin, right:thin };
+      const isMoney = c >= 10;
+      cell.alignment = { vertical:'middle', horizontal: isMoney && r>1 ? 'right' : 'center', wrapText:true };
+      if(r === 1) cell.fill = { type:'pattern', pattern:'solid', fgColor:{argb:'FFF3DDAF'} };
+      else if(sumRows.includes(r)) cell.fill = { type:'pattern', pattern:'solid', fgColor:{argb:'FFFFF2CC'} };
+      if(isMoney && r>1 && typeof cell.value === 'number') cell.numFmt = '#,##0';
+      if(c === 9 && r>1 && !sumRows.includes(r)) cell.alignment = { vertical:'middle', horizontal:'left', wrapText:true };
+    }
+  }
+  ws.views = [{ state:'frozen', ySplit:1 }];
+  const buffer = await wb.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const tag = [ledF.month !== 'all' ? ledF.month : '', ledF.type !== 'all' ? (ledF.type==='out'?'支出':'收入') : ''].filter(Boolean).join('_');
+  a.href = url; a.download = `記帳明細${tag ? '_' + tag : ''}_${ledToday()}.xlsx`;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  showToast('記帳 Excel 已下載');
+}
+
 /* ---------------- tabs ---------------- */
 function switchTab(tab){
   document.getElementById('tabAdd').classList.toggle('active', tab==='add');
   document.getElementById('tabList').classList.toggle('active', tab==='list');
   const libBtn = document.getElementById('libBtn');
   if(libBtn) libBtn.classList.toggle('active', tab==='library');
+  const ledBtn = document.getElementById('ledBtn');
+  if(ledBtn) ledBtn.classList.toggle('active', tab==='ledger');
   document.getElementById('viewAdd').style.display = tab==='add' ? 'block' : 'none';
   document.getElementById('viewList').style.display = tab==='list' ? 'block' : 'none';
   document.getElementById('viewLibrary').style.display = tab==='library' ? 'block' : 'none';
   if(tab==='list') renderList();
+  document.getElementById('viewLedger').style.display = tab==='ledger' ? 'block' : 'none';
   if(tab==='library') renderLibrary();
+  if(tab==='ledger') renderLedger();
 }
 
 /* ---------------- init ---------------- */
@@ -2592,6 +3076,7 @@ async function init(){
     showConnError('無法連線到資料庫，請檢查網路連線，或確認 Supabase 專案的資料表／權限設定是否正確。錯誤訊息：' + (e && e.message ? e.message : e));
   }
   try{ await loadLibrary(); }catch(e){ /* 資料櫃讀不到不影響其他功能 */ }
+  try{ await loadLedger(); }catch(e){ /* 記帳讀不到不影響其他功能 */ }
   renderAddView();
   renderTotals();
   renderList();
